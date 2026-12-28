@@ -1,0 +1,191 @@
+blueprint:
+  name: Deštníkový rádce / Umbrella adviser
+  description: >-
+    Když má v příštích hodinách pršet, hlasový asistent ti to řekne u dveří a po odchodu přijde zpráva na telefon.
+    Obojí i s časem, od kdy má pršet.
+
+
+    When rain is expected in the next hours, your voice assistant tells you by the door, and your phone gets
+    a message when you leave. Both say when the rain starts.
+  domain: automation
+  author: tomaszbrna
+  source_url: https://github.com/tomaszbrna/ha-destnikovy-radce/blob/main/blueprints/automation/tomaszbrna/destnikovy-radce.yaml
+  homeassistant:
+    min_version: "2025.6.0"
+  input:
+    osoba:
+      name: Osoba / Person
+      selector:
+        entity:
+          filter:
+            - domain: person
+    pocasi:
+      name: Počasí s hodinovou předpovědí / Weather with an hourly forecast
+      selector:
+        entity:
+          filter:
+            - domain: weather
+    naposledy:
+      name: Pomocník Datum a čas / Date and time helper
+      description: >-
+        Pamatuje si poslední upozornění, aby nechodilo pořád. Vytvoř nového pomocníka s datem i časem.
+        / Remembers the last reminder. Create a new helper with both date and time.
+      selector:
+        entity:
+          filter:
+            - domain: input_datetime
+    pohyb:
+      name: Čidlo pohybu u dveří / Motion sensor by the door
+      description: Nepovinné. / Optional.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: binary_sensor
+    satelit:
+      name: Hlasový asistent / Voice assistant
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: assist_satellite
+    zprava_odchod:
+      name: Co udělat po odchodu / What to do when you leave
+      description: >-
+        Třeba poslat zprávu na telefon. Připravené proměnné: titulek a zprava.
+        / For example notify your phone. Ready variables: titulek (title) and zprava (message).
+      default: []
+      selector:
+        action: {}
+    hodin:
+      name: Na kolik hodin dopředu / Hours ahead
+      default: 10
+      selector:
+        number:
+          min: 1
+          max: 24
+          unit_of_measurement: h
+    milimetry:
+      name: Od kolika mm za hodinu / From how many mm per hour
+      default: 0.3
+      selector:
+        number:
+          min: 0.1
+          max: 5
+          step: 0.1
+          unit_of_measurement: mm
+    od:
+      name: Upozorňovat od / Remind from
+      default: "05:00:00"
+      selector:
+        time: {}
+    do:
+      name: Upozorňovat do / Remind until
+      default: "20:00:00"
+      selector:
+        time: {}
+    pauza:
+      name: Pak mlčet / Then stay silent for
+      default: 6
+      selector:
+        number:
+          min: 0
+          max: 24
+          unit_of_measurement: h
+    jazyk:
+      name: Jazyk zpráv / Message language
+      default: cs
+      selector:
+        select:
+          options:
+            - label: Česky
+              value: cs
+            - label: English
+              value: en
+
+mode: single
+max_exceeded: silent
+
+triggers:
+  - trigger: state
+    id: dvere
+    entity_id: !input pohyb
+    to: "on"
+  - trigger: state
+    id: odchod
+    entity_id: !input osoba
+    from: home
+
+variables:
+  osoba: !input osoba
+  pocasi: !input pocasi
+  naposledy: !input naposledy
+  satelit: !input satelit
+  hodin: !input hodin
+  milimetry: !input milimetry
+  pauza: !input pauza
+  jazyk: !input jazyk
+
+conditions:
+  - condition: time
+    after: !input od
+    before: !input do
+  - condition: template
+    value_template: "{{ now().timestamp() - (state_attr(naposledy, 'timestamp') | float(0)) >= pauza * 3600 }}"
+  - condition: template
+    value_template: >-
+      {{ trigger.id == 'odchod' and trigger.to_state.state not in ['unavailable', 'unknown']
+         or trigger.id == 'dvere' and is_state(osoba, 'home') and satelit | count > 0 }}
+
+actions:
+  - action: weather.get_forecasts
+    target:
+      entity_id: !input pocasi
+    data:
+      type: hourly
+    response_variable: predpoved
+  - variables:
+      dest: >-
+        {% set ns = namespace(od=none, mm=0) %}
+        {% for x in predpoved[pocasi].forecast %}
+          {% set t = as_datetime(x.datetime) | as_local %}
+          {% if now() - timedelta(minutes=59) <= t <= now() + timedelta(hours=hodin)
+             and (x.precipitation | default(0) | float(0) >= milimetry
+                  or x.condition | default('') in ['rainy', 'pouring', 'lightning-rainy', 'snowy-rainy']) %}
+            {% set ns.od = ns.od if ns.od is not none else t %}
+            {% set ns.mm = ns.mm + x.precipitation | default(0) | float(0) %}
+          {% endif %}
+        {% endfor %}
+        {{ {'prsi': ns.od is not none, 'ted': ns.od is not none and ns.od <= now(),
+            'hodina': ns.od.hour if ns.od is not none else 0, 'mm': ns.mm | round(1)} }}
+  - condition: template
+    value_template: "{{ dest.prsi }}"
+  - variables:
+      titulek: "{{ '☂️ Got your umbrella?' if jazyk == 'en' else '☂️ Máš deštník?' }}"
+      kdy: >-
+        {% if jazyk == 'en' %}{{ 'It is raining now' if dest.ted else 'Rain is expected from ' ~ dest.hodina ~ ':00' }}
+        {% else %}{{ 'Prší už teď' if dest.ted else 'Pršet má od ' ~ dest.hodina ~ ' hodin' }}{% endif %}
+      zprava: >-
+        {% if jazyk == 'en' %}{{ kdy }}{{ ', about ' ~ dest.mm ~ ' mm in the next hours' if dest.mm > 0 }}.
+        {% else %}{{ kdy }}{{ ', v příštích hodinách zhruba ' ~ (dest.mm | string | replace('.', ',')) ~ ' mm' if dest.mm > 0 }}.{% endif %}
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: dvere
+        sequence:
+          - action: assist_satellite.announce
+            continue_on_error: true
+            target:
+              entity_id: !input satelit
+            data:
+              message: >-
+                {% if jazyk == 'en' %}{{ ['Take an umbrella.', 'You may need an umbrella.'] | random }} {{ kdy }}.
+                {% else %}{{ ['Nezapomeň deštník.', 'Vezmi si deštník.', 'Deštník se dnes hodí.'] | random }} {{ kdy }}.{% endif %}
+    default: !input zprava_odchod
+  - action: input_datetime.set_datetime
+    target:
+      entity_id: !input naposledy
+    data:
+      timestamp: "{{ now().timestamp() }}"
